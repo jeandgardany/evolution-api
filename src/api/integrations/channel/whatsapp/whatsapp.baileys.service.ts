@@ -1025,13 +1025,23 @@ export class BaileysStartupService extends ChannelStartupService {
           ).map((chat) => chat.remoteJid),
         );
 
+        // History sync can list chats by @lid; save them under the phone JID when the contact list
+        // carries it, so they match the chats created by live messages (upstream 70d334b0, d131e83d).
+        const phoneByLid = new Map<string, string>();
+        for (const contact of contacts ?? []) {
+          const phone = (contact as any)?.phoneNumber as string | undefined;
+          if (contact?.id?.includes('@lid') && phone) phoneByLid.set(contact.id, phone);
+        }
+
         for (const chat of chats) {
-          if (chatsRepository?.has(chat.id)) {
+          const remoteJid = (chat.id?.includes('@lid') && phoneByLid.get(chat.id)) || chat.id;
+          if (chatsRepository?.has(remoteJid)) {
             continue;
           }
+          chatsRepository.add(remoteJid);
 
           chatsRaw.push({
-            remoteJid: chat.id,
+            remoteJid,
             instanceId: this.instanceId,
             name: chat.name,
           });
