@@ -241,6 +241,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private readonly msgRetryCounterCache: CacheStore = new NodeCache();
   private readonly userDevicesCache: CacheStore = new NodeCache();
   private endSession = false;
+  // Set while the instance is being logged out/deleted so the close event that follows does not
+  // reconnect it (upstream 933a28de). Cleared again when a new connection starts.
+  private isDeleting = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private lastStream515At = 0;
 
@@ -257,9 +260,30 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async logoutInstance() {
-    await this.client?.logout('Log out instance: ' + this.instanceName);
+    // Mark instance as deleting to prevent reconnection attempts (upstream 933a28de, 72ca397c).
+    this.isDeleting = true;
+    this.endSession = true;
 
-    this.client?.ws?.close();
+    if (this.client) {
+      try {
+        await this.client.logout('Log out instance: ' + this.instanceName);
+      } catch (error) {
+        // Recoverable: the credential cleanup below still runs and the row is forced to 'close'.
+        this.logger.warn(
+          `logoutInstance: client.logout() failed (${(error as Error)?.message}), proceeding with credential cleanup`,
+        );
+      }
+
+      try {
+        this.client.ws?.close();
+        this.client.end(new Error('Instance logout'));
+      } catch {
+        // ignore — ws may already be closed
+      }
+    }
+
+    // Concurrent readers must see the post-logout state right away.
+    this.stateConnection = { state: 'close', statusReason: DisconnectReason.loggedOut };
 
     const sessionExists = await this.prismaRepository.session.findFirst({
       where: { sessionId: this.instanceId },
@@ -271,6 +295,11 @@ export class BaileysStartupService extends ChannelStartupService {
         },
       });
     }
+
+    await this.prismaRepository.instance.update({
+      where: { id: this.instanceId },
+      data: { connectionStatus: 'close' },
+    });
   }
 
   public async getProfileName() {
@@ -418,6 +447,12 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'close') {
+      // Logout/deletion in progress, or the QR code limit ended the session: never reconnect (upstream 933a28de).
+      if (this.isDeleting || this.endSession) {
+        this.logger.info('Instance is being deleted/ended, skipping reconnection attempt');
+        return;
+      }
+
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
 
       // Guard: if connection closed before QR was scanned (no wuid, no error code), do not reconnect
@@ -432,7 +467,14 @@ export class BaileysStartupService extends ChannelStartupService {
       const shouldReconnect =
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
       if (shouldReconnect) {
-        await this.connectToWhatsapp(this.phoneNumber);
+        // Short delay avoids tight reconnection loops when WhatsApp keeps closing the socket (upstream 933a28de).
+        this.logger.info(`Connection closed (status ${statusCode}), reconnecting in 3 seconds...`);
+        setTimeout(() => {
+          if (this.isDeleting || this.endSession) return;
+          this.connectToWhatsapp(this.phoneNumber).catch((error) =>
+            this.logger.error({ message: 'Reconnection failed', error: (error as Error)?.message }),
+          );
+        }, 3000);
       } else {
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
@@ -470,6 +512,10 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
+      if (!this.client?.user?.id) {
+        this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
+        return;
+      }
       this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
       try {
         const profilePic = await this.profilePicture(this.instance.wuid);
@@ -691,6 +737,7 @@ export class BaileysStartupService extends ChannelStartupService {
     };
 
     this.endSession = false;
+    this.isDeleting = false;
 
     this.client = makeWASocket(socketConfig);
 
