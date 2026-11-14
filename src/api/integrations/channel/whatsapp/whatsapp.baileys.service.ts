@@ -1451,6 +1451,11 @@ export class BaileysStartupService extends ChannelStartupService {
       const readChatToUpdate: Record<string, true> = {}; // {remoteJid: true}
 
       for await (const { key, update } of args) {
+        // Strip the device suffix ("5585...:12@s.whatsapp.net") so DB lookups match (upstream 2e3c8184, 52a8d9ea).
+        const keyAny = key as any;
+        if (keyAny.remoteJid) keyAny.remoteJid = keyAny.remoteJid.replace(/:\d+(?=@)/, '');
+        if (keyAny.participant) keyAny.participant = keyAny.participant.replace(/:\d+(?=@)/, '');
+
         if (settings?.groupsIgnore && key.remoteJid?.includes('@g.us')) {
           continue;
         }
