@@ -30,7 +30,7 @@ export class WebhookController extends EventController implements EventControlle
       }
     }
 
-    return this.prisma.webhook.upsert({
+    const saved = await this.prisma.webhook.upsert({
       where: {
         instanceId: this.monitor.waInstances[instanceName].instanceId,
       },
@@ -52,6 +52,17 @@ export class WebhookController extends EventController implements EventControlle
         webhookByEvents: data.webhook.byEvents,
       },
     });
+
+    // The channel keeps an in-memory copy (localWebhook) that decides whether media is downloaded
+    // and attached as base64. It was only loaded on connect, so enabling base64 on a connected
+    // instance had no effect until a restart (incoming audio/images came without base64).
+    try {
+      await this.monitor.waInstances[instanceName]?.loadWebhook?.();
+    } catch {
+      // the saved config still applies on the next connect
+    }
+
+    return saved;
   }
 
   public async emit({
