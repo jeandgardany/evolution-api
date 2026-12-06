@@ -93,6 +93,7 @@ import { status } from '@utils/renderStatus';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
 import { AuthStateProvider } from '@utils/use-multi-file-auth-state-provider-files';
 import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-redis-db';
+import { invalidateWaWebVersion, resolveWaWebVersion } from '@utils/waWebVersion';
 import axios from 'axios';
 import makeWASocket, {
   AnyMessageContent,
@@ -105,7 +106,6 @@ import makeWASocket, {
   delay,
   DisconnectReason,
   downloadMediaMessage,
-  fetchLatestBaileysVersion,
   generateWAMessageFromContent,
   getAggregateVotesInPollMessage,
   getContentType,
@@ -246,6 +246,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private isDeleting = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private lastStream515At = 0;
+  private reconnect405Count = 0;
 
   // After WhatsApp emits "stream:error 515" (restart required) it usually closes with `loggedOut`;
   // that close is not a real logout, so any close inside this window still reconnects (upstream #2509).
@@ -468,13 +469,24 @@ export class BaileysStartupService extends ChannelStartupService {
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
       if (shouldReconnect) {
         // Short delay avoids tight reconnection loops when WhatsApp keeps closing the socket (upstream 933a28de).
-        this.logger.info(`Connection closed (status ${statusCode}), reconnecting in 3 seconds...`);
+        // 405 = WhatsApp refused the announced Web version: drop the cached one so the next attempt refetches it.
+        // Back off while it keeps failing to avoid hammering WhatsApp.
+        if (statusCode === 405) {
+          invalidateWaWebVersion();
+          this.reconnect405Count = Math.min(this.reconnect405Count + 1, 5);
+        } else if (statusCode !== undefined) {
+          this.reconnect405Count = 0;
+        }
+        const reconnectDelayMs = [3000, 3000, 10000, 30000, 60000, 60000][this.reconnect405Count];
+        this.logger.info(
+          `Connection closed (status ${statusCode}), reconnecting in ${reconnectDelayMs / 1000} seconds...`,
+        );
         setTimeout(() => {
           if (this.isDeleting || this.endSession) return;
           this.connectToWhatsapp(this.phoneNumber).catch((error) =>
             this.logger.error({ message: 'Reconnection failed', error: (error as Error)?.message }),
           );
-        }, 3000);
+        }, reconnectDelayMs);
       } else {
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
@@ -512,6 +524,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
+      this.reconnect405Count = 0;
       if (!this.client?.user?.id) {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;
@@ -637,17 +650,9 @@ export class BaileysStartupService extends ChannelStartupService {
       this.logger.info(`Browser: ${browser}`);
     }
 
-    let version;
-    let log;
-
-    if (session.VERSION) {
-      version = session.VERSION.split('.');
-      log = `Baileys version env: ${version}`;
-    } else {
-      const baileysVersion = await fetchLatestBaileysVersion();
-      version = baileysVersion.version;
-      log = `Baileys version: ${version}`;
-    }
+    const resolved = await resolveWaWebVersion(session.VERSION || process.env.CONFIG_SESSION_PHONE_VERSION);
+    const version = resolved.version;
+    const log = `Baileys version: ${version} (${resolved.source})`;
 
     this.logger.info(log);
 
